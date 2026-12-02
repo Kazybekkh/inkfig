@@ -1,4 +1,5 @@
 import shutil
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -6,20 +7,24 @@ import pytest
 from inkfig.cli import main
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
-EXAMPLES = [
+ROOT = Path(__file__).resolve().parent.parent
+ACCEPTANCE = [
     "area", "left-n4", "convergence-n4", "convergence-n8", "convergence-n32", "signed-sin",
 ]
+EXAMPLES = sorted(p.stem for p in (ROOT / "examples").glob("*.ink"))
 
 
-@pytest.fixture
-def built(tmp_path, examples_dir):
-    """Build every example twice, into two separate folders."""
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    """Build every example twice, into two separate folders (once per test run)."""
+    out = tmp_path_factory.mktemp("built")
     for run in ("a", "b"):
-        assert main(["build", str(examples_dir), "--out", str(tmp_path / run)]) == 0
-    return tmp_path
+        assert main(["build", str(ROOT / "examples"), "--out", str(out / run)]) == 0
+    return out
 
 
 def test_all_examples_exist(examples_dir):
+    assert set(ACCEPTANCE) <= set(EXAMPLES)
     for name in EXAMPLES:
         assert (examples_dir / f"{name}.ink").is_file()
         assert (examples_dir / f"{name}.svg").is_file()

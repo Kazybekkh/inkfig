@@ -1,21 +1,32 @@
-"""Turning a parsed Spec into SVG bytes with matplotlib."""
+"""Turning a parsed Spec into SVG bytes with matplotlib (2D figures).
+
+3D figures are drawn by render3d.py, and graph-theory diagrams by graph.py.
+"""
 
 from __future__ import annotations
 
 import io
+import math
 
 import matplotlib
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from matplotlib.markers import MarkerStyle
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Circle as CirclePatch
+from matplotlib.patches import FancyArrowPatch, Rectangle
+from matplotlib.patches import Polygon as PolygonPatch
 from matplotlib.path import Path as MPath
 from matplotlib.transforms import Affine2D
 
-from . import style
+from . import graph, style
 from .expr import Expr
-from .spec import Curve, Label, Line, Point, Riemann, ShadeBetween, ShadeUnder, Spec
+from .graph import align_for, points_transform
+from .spec import (
+    Angle, Arrow, Circle, Curve, Edge, Label, Line, Node, Parametric, Point, Polygon,
+    Riemann, ShadeBetween, ShadeUnder, Spec, coords_of,
+)
 
 SAMPLES = 801  # points per curve
 
@@ -46,14 +57,68 @@ def riemann_sum(f, a: float, b: float, n: int, rule: str = "left") -> float:
     return float(width * heights.sum())
 
 
+def finite(values):
+    """Values as floats, with infinities turned into gaps (nan)."""
+    values = np.asarray(values, dtype=float)
+    return np.where(np.isfinite(values), values, np.nan)
+
+
 def _sample(f: Expr, a: float, b: float):
     xs = np.linspace(a, b, SAMPLES)
-    ys = np.asarray(f(xs), dtype=float)
-    ys = np.where(np.isfinite(ys), ys, np.nan)
-    return xs, ys
+    return xs, finite(f(xs))
 
 
-# --- Drawing --------------------------------------------------------------
+def sample_parametric(item: Parametric):
+    ts = np.linspace(item.a, item.b, SAMPLES)
+    coords = [finite(item.fx(ts)), finite(item.fy(ts))]
+    if item.fz is not None:
+        coords.append(finite(item.fz(ts)))
+    return coords
+
+
+# --- Fitting the window to the content ------------------------------------
+
+
+def fit_window(spec: Spec) -> tuple[float, float, float, float]:
+    """A window around everything in a 2D spec that has none."""
+    xs, ys = [], []
+
+    def add(x, y):
+        xs.extend(np.ravel(x))
+        ys.extend(np.ravel(y))
+
+    for item in spec.items:
+        if isinstance(item, Curve):
+            add(*_sample(item.f, item.a, item.b))
+        elif isinstance(item, Parametric):
+            add(*sample_parametric(item))
+        elif isinstance(item, ShadeUnder):
+            add(*_sample(item.f, item.a, item.b))
+            add([item.a, item.b], [0, 0])
+        elif isinstance(item, ShadeBetween):
+            add(*_sample(item.f, item.a, item.b))
+            add(*_sample(item.g, item.a, item.b))
+        elif isinstance(item, Riemann):
+            lefts, width, heights = riemann_heights(item.f, item.a, item.b, item.n, item.rule)
+            add(lefts, heights)
+            add([item.a, item.b], [0, 0])
+        elif isinstance(item, Circle):
+            (x, y), r = item.c, item.r
+            add([x - r, x + r], [y - r, y + r])
+        else:
+            for c in coords_of(item):
+                add(c[0], c[1])
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    xs, ys = xs[np.isfinite(xs)], ys[np.isfinite(ys)]
+    if xs.size == 0 or ys.size == 0:
+        return (-1.0, 1.0, -1.0, 1.0)
+    pad = style.FIT_PADDING * max(np.ptp(xs), np.ptp(ys), 1e-9)
+    xpad = pad if np.ptp(xs) > 0 else max(pad, 0.5)
+    ypad = pad if np.ptp(ys) > 0 else max(pad, 0.5)
+    return (xs.min() - xpad, xs.max() + xpad, ys.min() - ypad, ys.max() + ypad)
+
+
+# --- Axes and ticks -------------------------------------------------------
 
 
 def _arrowhead(direction: str) -> MarkerStyle:
@@ -74,8 +139,8 @@ def _tick_label(value: float, label: str | None) -> str:
     return f"${value:g}$"
 
 
-def _draw_axes(ax, spec: Spec) -> None:
-    xmin, xmax, ymin, ymax = spec.window
+def _draw_axes(ax, spec: Spec, window, renderer) -> None:
+    xmin, xmax, ymin, ymax = window
     # The axes cross at the origin, or at the nearest window edge.
     x0 = float(np.clip(0.0, xmin, xmax))
     y0 = float(np.clip(0.0, ymin, ymax))
@@ -106,7 +171,7 @@ def _draw_axes(ax, spec: Spec) -> None:
     ax.plot(1, y0, marker=_arrowhead("right"), transform=ax.get_yaxis_transform(), **common)
     ax.plot(x0, 1, marker=_arrowhead("up"), transform=ax.get_xaxis_transform(), **common)
 
-    _place_tick_labels(ax, spec, x0, y0)
+    _place_tick_labels(ax, spec, x0, y0, renderer)
 
     text = dict(textcoords="offset points", annotation_clip=False, zorder=Z_AXES, color=style.INK)
     ax.annotate("$x$", (1, y0), xycoords=ax.get_yaxis_transform(), xytext=(4, 0),
@@ -155,8 +220,7 @@ def _ink_paths(ax):
     return out
 
 
-def _place_tick_labels(ax, spec: Spec, x0: float, y0: float) -> None:
-    renderer = FigureCanvasAgg(ax.figure).get_renderer()
+def _place_tick_labels(ax, spec: Spec, x0: float, y0: float, renderer) -> None:
     obstacles = _ink_paths(ax)
     margin = style.TICK_LABEL_MARGIN / 72 * ax.figure.dpi
 
@@ -168,7 +232,7 @@ def _place_tick_labels(ax, spec: Spec, x0: float, y0: float) -> None:
             ann.set_position(offset)
             ann.set_ha(ha)
             ann.set_va(va)
-            box = ann.get_window_extent(renderer).expanded(1, 1).padded(margin)
+            box = ann.get_window_extent(renderer).padded(margin)
             if not any(path.intersects_bbox(box, filled=filled) for path, filled in obstacles):
                 return
         # Nothing is clear: fall back to the preferred place.
@@ -182,8 +246,48 @@ def _place_tick_labels(ax, spec: Spec, x0: float, y0: float) -> None:
         place(_tick_label(v, label), (x0, v), Y_TICK_PLACES)
 
 
-def _draw_item(ax, item, spec: Spec) -> None:
-    xmin, xmax, _, _ = spec.window
+# --- Items ----------------------------------------------------------------
+
+
+def _add_shape(ax, make_patch, filled: bool, dashed: bool) -> None:
+    """A light fill under everything else, and an outline at curve level."""
+    if filled:
+        ax.add_patch(make_patch(facecolor=style.INK, alpha=style.SHADE_ALPHA, linewidth=0,
+                                edgecolor="none", zorder=Z_SHADE))
+    ax.add_patch(make_patch(zorder=Z_CURVE, **style.outline_kwargs(style.SHAPE_LW, dashed)))
+
+
+def _draw_angle(ax, item: Angle) -> None:
+    """An arc (or a small square for a right angle), measured in points."""
+    to_display = ax.transData.transform
+    vertex = to_display(item.at)
+    u1, u2 = to_display(item.p) - vertex, to_display(item.q) - vertex
+    a1, a2 = math.atan2(u1[1], u1[0]), math.atan2(u2[1], u2[0])
+    sweep = (a2 - a1) % (2 * math.pi)
+    trans = points_transform(ax, *item.at)
+    if item.right:
+        s = style.RIGHT_ANGLE_SIZE
+        e1 = np.array([math.cos(a1), math.sin(a1)])
+        e2 = np.array([math.cos(a2), math.sin(a2)])
+        xy = np.array([s * e1, s * (e1 + e2), s * e2])
+        reach = s * math.hypot(*(e1 + e2))
+    else:
+        theta = np.linspace(a1, a1 + sweep, 90)
+        xy = item.radius * np.column_stack([np.cos(theta), np.sin(theta)])
+        reach = item.radius
+    ax.add_line(Line2D(xy[:, 0], xy[:, 1], transform=trans, color=style.INK,
+                       linewidth=style.AXES_LW, zorder=Z_CURVE, clip_on=False))
+    if item.text is not None:
+        mid = a1 + sweep / 2
+        d = reach + style.LABEL_OFFSET
+        dx, dy = d * math.cos(mid), d * math.sin(mid)
+        ha, va = align_for(dx, dy)
+        ax.annotate(item.text, item.at, xytext=(dx, dy), textcoords="offset points",
+                    ha=ha, va=va, annotation_clip=False, zorder=Z_TOP, color=style.INK)
+
+
+def _draw_item(ax, item, window) -> None:
+    xmin, xmax, _, _ = window
 
     if isinstance(item, ShadeUnder):
         xs, ys = _sample(item.f, item.a, item.b)
@@ -210,11 +314,29 @@ def _draw_item(ax, item, spec: Spec) -> None:
         a = xmin if item.a is None else item.a
         b = xmax if item.b is None else item.b
         xs, ys = _sample(item.f, a, b)
-        ax.plot(xs, ys, zorder=Z_CURVE, **style.line_kwargs("curve", item.dashed))
+        ax.plot(xs, ys, zorder=Z_CURVE, **style.line_kwargs(style.CURVE_LW, item.dashed))
+
+    elif isinstance(item, Parametric):
+        xs, ys = sample_parametric(item)
+        ax.plot(xs, ys, zorder=Z_CURVE, **style.line_kwargs(style.CURVE_LW, item.dashed))
 
     elif isinstance(item, Line):
         (x1, y1), (x2, y2) = item.p, item.q
-        ax.plot([x1, x2], [y1, y2], zorder=Z_CURVE, **style.line_kwargs("line", item.dashed))
+        ax.plot([x1, x2], [y1, y2], zorder=Z_CURVE, **style.line_kwargs(style.CURVE_LW, item.dashed))
+
+    elif isinstance(item, Arrow):
+        ax.add_patch(FancyArrowPatch(item.p, item.q, shrinkA=0, shrinkB=0, clip_on=False,
+                                     zorder=Z_CURVE, **style.vector_kwargs(item.dashed)))
+
+    elif isinstance(item, Circle):
+        _add_shape(ax, lambda **kw: CirclePatch(item.c, item.r, **kw), item.filled, item.dashed)
+
+    elif isinstance(item, Polygon):
+        _add_shape(ax, lambda **kw: PolygonPatch(item.points, closed=True, **kw),
+                   item.filled, item.dashed)
+
+    elif isinstance(item, Angle):
+        _draw_angle(ax, item)
 
     elif isinstance(item, Point):
         face = style.PAPER if item.open else style.INK
@@ -224,13 +346,8 @@ def _draw_item(ax, item, spec: Spec) -> None:
                 clip_on=False, zorder=Z_TOP)
 
     elif isinstance(item, Label):
-        d = style.LABEL_OFFSET
-        offset, ha, va = {
-            "above": ((0, d), "center", "bottom"),
-            "below": ((0, -d), "center", "top"),
-            "left": ((-d, 0), "right", "center"),
-            "right": ((d, 0), "left", "center"),
-        }[item.where]
+        offset = style.label_offset(item.where)
+        ha, va = align_for(*offset)
         ax.annotate(item.text, item.p, xytext=offset, textcoords="offset points",
                     ha=ha, va=va, annotation_clip=False, zorder=Z_TOP, color=style.INK)
 
@@ -238,24 +355,42 @@ def _draw_item(ax, item, spec: Spec) -> None:
         raise TypeError(f"unknown item {item!r}")
 
 
+def _draw_2d(spec: Spec) -> Figure:
+    fig = Figure(figsize=spec.size)
+    ax = fig.add_axes((0, 0, 1, 1))
+    window = spec.window or fit_window(spec)
+    xmin, xmax, ymin, ymax = window
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(ymin, ymax)
+    ax.set_aspect("equal" if spec.equal_aspect else "auto", adjustable="box")
+    ax.apply_aspect()  # fix the data-to-display mapping before measuring in points
+    ax.patch.set_visible(False)
+    renderer = FigureCanvasAgg(fig).get_renderer()
+
+    for item in spec.items:
+        if not isinstance(item, (Node, Edge)):
+            _draw_item(ax, item, window)
+    graph.draw(ax, renderer,
+               [i for i in spec.items if isinstance(i, Node)],
+               [i for i in spec.items if isinstance(i, Edge)])
+
+    if spec.show_axes:
+        _draw_axes(ax, spec, window, renderer)
+    else:
+        ax.set_axis_off()
+    return fig
+
+
 def render(spec: Spec) -> bytes:
     """Render a spec to SVG bytes. Deterministic for a given spec."""
     with matplotlib.rc_context(style.RCPARAMS):
-        fig = Figure(figsize=spec.size)
-        ax = fig.add_axes((0, 0, 1, 1))
-        xmin, xmax, ymin, ymax = spec.window
-        ax.set_xlim(xmin, xmax)
-        ax.set_ylim(ymin, ymax)
-        ax.patch.set_visible(False)
+        save = dict(style.SAVE_KWARGS)
+        if spec.is3d:
+            from .render3d import draw_3d
 
-        for item in spec.items:
-            _draw_item(ax, item, spec)
-
-        if spec.axes:
-            _draw_axes(ax, spec)
+            fig, save["bbox_inches"] = draw_3d(spec)
         else:
-            ax.set_axis_off()
-
+            fig = _draw_2d(spec)
         buf = io.BytesIO()
-        fig.savefig(buf, **style.SAVE_KWARGS)
+        fig.savefig(buf, **save)
     return buf.getvalue()

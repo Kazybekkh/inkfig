@@ -40,6 +40,38 @@ TICK_LABEL_GAP = 2.0
 TICK_LABEL_SHIFT = 2.5
 TICK_LABEL_MARGIN = 1.0
 
+# Padding around the content when a 2D spec has no window, as a fraction of
+# the content's larger side.
+FIT_PADDING = 0.06
+
+# Geometry: angle marks (pt).
+ANGLE_RADIUS = 12.0
+RIGHT_ANGLE_SIZE = 7.0
+SHAPE_LW = 1.1  # circles and polygons
+
+# Vectors (the `arrow` command) and graph edges: arrowhead size in pt.
+VECTOR_LW = 1.1
+HEAD_LENGTH = 6.0
+HEAD_WIDTH = 4.0
+
+# Graph theory diagrams.
+NODE_RADIUS = 8.0  # pt; grows to fit the widest label
+NODE_LW = 0.9
+NODE_DOT_RADIUS = 2.4
+EDGE_LW = 0.9
+EDGE_GAP = 1.5  # pt between an edge's end and its node
+LOOP_SIZE = 26.0  # pt that a self-loop reaches out from its node
+EDGE_LABEL_OFFSET = 3.0
+
+# 3D figures: default view (elevation, azimuth in degrees), surface mesh
+# (cells per side), mesh line width, and the grey range of the shading.
+VIEW_3D = (22.0, 35.0)
+SURFACE_MESH = 24
+SURFACE_LW = 0.35
+SURFACE_GREY = (0.70, 0.97)  # darkest and lightest face
+BOX_ASPECT_3D = (1.0, 1.0, 0.8)  # unless `aspect equal`
+AXIS_OVERHANG_3D = 0.18  # axis arrows run this far past the window (fraction of span)
+
 SAVE_KWARGS = {
     "format": "svg",
     "bbox_inches": "tight",
@@ -92,9 +124,44 @@ def rect_kwargs() -> dict:
     return {"facecolor": (0, 0, 0, SHADE_ALPHA), "edgecolor": INK, "linewidth": RECT_LW}
 
 
-def line_kwargs(kind: str = "curve", dashed: bool = False) -> dict:
-    lw = {"curve": CURVE_LW, "line": CURVE_LW}[kind]
+def line_kwargs(lw: float = CURVE_LW, dashed: bool = False) -> dict:
+    """Keyword arguments for a drawn line (Line2D)."""
     kw = {"color": INK, "linewidth": lw, "solid_capstyle": "round"}
     if dashed:
         kw.update(linewidth=DASHED_LW, linestyle=(0, DASHES), dash_capstyle="butt")
     return kw
+
+
+def outline_kwargs(lw: float, dashed: bool = False, filled: bool = False) -> dict:
+    """Keyword arguments for an outlined patch (circle, polygon, arrow)."""
+    face = (0, 0, 0, SHADE_ALPHA) if filled else "none"
+    kw = {"edgecolor": INK, "facecolor": face, "linewidth": lw, "joinstyle": "round"}
+    if dashed:
+        kw.update(linewidth=DASHED_LW, linestyle=(0, DASHES))
+    return kw
+
+
+def arrowstyle(kind: str = "->") -> str:
+    """A matplotlib arrowstyle for an edge kind: --, ->, <- or <->.
+
+    Use with ``mutation_scale=HEAD_LENGTH``, so the head length is HEAD_LENGTH pt.
+    """
+    base = {"--": "-", "->": "-|>", "<-": "<|-", "<->": "<|-|>"}[kind]
+    if base == "-":
+        return base
+    return f"{base},head_length=1,head_width={HEAD_WIDTH / 2 / HEAD_LENGTH:.4f}"
+
+
+def vector_kwargs(dashed: bool = False, lw: float = VECTOR_LW) -> dict:
+    """Keyword arguments for a FancyArrowPatch drawn as a vector."""
+    kw = {"arrowstyle": arrowstyle("->"), "mutation_scale": HEAD_LENGTH, "color": INK,
+          "linewidth": lw, "joinstyle": "miter", "capstyle": "butt"}
+    if dashed:
+        kw.update(linewidth=DASHED_LW, linestyle=(0, DASHES))
+    return kw
+
+
+def label_offset(where: str, distance: float = LABEL_OFFSET) -> tuple[float, float]:
+    """Offset in points for a label placed above, below, left or right of its anchor."""
+    return {"above": (0, distance), "below": (0, -distance),
+            "left": (-distance, 0), "right": (distance, 0)}[where]
